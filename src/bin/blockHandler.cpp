@@ -15,6 +15,26 @@
 
 
 using HITFLAG = RE::HitData::Flag;
+namespace {
+	// Keep the original actor alive, but re-resolve identity and gameplay state
+	// after calls that can reenter the game or another plugin.
+	struct BlockActor {
+		explicit BlockActor(RE::Actor* actor) :
+			handle(actor ? actor->GetHandle() : RE::ActorHandle{}), pinned(handle.get()) {}
+
+		bool current(RE::Actor* expected) const {
+			if (!expected || pinned.get() != expected || !CombatRuntime::get().ready() ||
+				session != CombatRuntime::get().session()) return false;
+			auto actor = handle.get();
+			return actor.get() == expected && !actor->IsDeleted() && !actor->IsDisabled() &&
+				actor->Is3DLoaded() && !Utils::Actor::isDead(actor.get());
+		}
+
+		std::uint64_t session{CombatRuntime::get().session()};
+		RE::ActorHandle handle;
+		RE::NiPointer<RE::Actor> pinned;
+	};
+}
 void blockHandler::init()
 {
 	this->pcPerfectBlockCountdown = settings::uPerfectBlockAccum;
@@ -22,6 +42,7 @@ void blockHandler::init()
 void blockHandler::reset()
 {
 	pendingProjectiles.clear();
+	++projectileGeneration;
 	++blockGeneration;
 	isBlockButtonPressed = isPcTimedBlocking = isPcBlockingCoolDown = isPcTimedBlockSuccess = false;
 	isPcTackling = isPcTackleCooldown = isPcHot = false;
@@ -134,8 +155,10 @@ inline bool blockHandler::isTimedBlockElapsedTimeLessThan(float a_in)
 }
 
 void blockHandler::onBlockKeyDown() {
-		if (!isBlockButtonPressed) ++blockGeneration;
-		isBlockButtonPressed = true;
+	if (!isBlockButtonPressed) {
+		++blockGeneration;
+	}
+	isBlockButtonPressed = true;
 	if (!settings::bTimedBlockToggle && !settings::bTimedBlockProjectileToggle) {
 		return;
 	}
@@ -214,113 +237,116 @@ bool blockHandler::isInBlockAngle(RE::Actor* blocker, RE::TESObjectREFR* a_obj)
 	return (angle <= data::fCombatHitConeAngle && angle >= -data::fCombatHitConeAngle);
 }
 
-bool blockHandler::tryParryProjectile(RE::Actor* a_blocker, RE::Projectile* a_projectile, RE::hkpCollidable*, float a_cost, bool a_forced = false)
+bool blockHandler::processProjectileBlock(RE::Actor* actor, RE::Projectile* projectile, bool missile)
 {
-	if (a_forced || (a_blocker->IsPlayerRef() && getIsPcTimedBlocking())) {
-
-		if (a_blocker->IsPlayerRef()) {
-			OnPcSuccessfulTimedBlock();
+	if (!actor || !projectile || !CombatRuntime::get().ready() ||
+		(!settings::bTimedBlockProjectileToggle && !settings::bBlockProjectileToggle)) return false;
+	const auto handle=projectile->GetHandle();
+	const auto blocker=actor->GetHandle();
+	auto pinned=handle.get();
+	auto owner=blocker.get();
+	if (!pinned || pinned->AsProjectile()!=projectile || owner.get()!=actor) return false;
+	const auto generation=projectileGeneration;
+	if (auto [it,inserted]=pendingProjectiles.emplace(handle,blocker); !inserted)
+		return it->second==blocker;
+	struct Reservation {
+		blockHandler& self;
+		RE::ObjectRefHandle handle;
+		std::uint64_t generation;
+		bool accepted{};
+		~Reservation() {
+			if (!accepted && self.projectileGeneration==generation) self.pendingProjectiles.erase(handle);
 		}
-
-		
-		const bool deflect = Utils::Actor::tryDamageAv(a_blocker, RE::ActorValue::kMagicka, a_cost);
-		return queueProjectileBlock(a_blocker, a_projectile, deflect, settings::fTimedBlockProjectileExp);
-	}
-	return false;
-}
-
-
-bool blockHandler::tryBlockProjectile(RE::Actor* a_blocker, RE::Projectile* a_projectile, float a_cost) 
-{
-	if (Utils::Actor::tryDamageAv(a_blocker, RE::ActorValue::kMagicka, a_cost)) {
-		return queueProjectileBlock(a_blocker, a_projectile, false, settings::fBlockProjectileExp);
-	}
-	return false;
-}
-
-
-bool blockHandler::processProjectileBlock(RE::Actor* a_blocker, RE::Projectile* a_projectile, RE::hkpCollidable* a_projectile_collidable) 
-{
-	if (!a_blocker || !a_projectile || !CombatRuntime::get().ready()) return false;
-	const auto projectileHandle=a_projectile->GetHandle();
-	if (pendingProjectiles.contains(projectileHandle)) return true;
-	auto accepted=[this,projectileHandle] {
-		pendingProjectiles.insert(projectileHandle);
-		return true;
+	} reservation{*this,handle,generation};
+	const auto current=[&] {
+		auto ref=handle.get();
+		if (generation!=projectileGeneration || !CombatRuntime::get().ready() ||
+			!ref || ref->AsProjectile()!=projectile || blocker.get().get()!=actor ||
+			actor->IsDeleted() || actor->IsDisabled() || !actor->Is3DLoaded() || Utils::Actor::isDead(actor) ||
+			projectile->IsDeleted() || projectile->IsDisabled()) return false;
+		const auto& rt=projectile->GetProjectileRuntimeData();
+		return !rt.flags.any(RE::Projectile::Flags::kDestroyed) && !rt.flags.any(RE::Projectile::Flags::kFading)
+			&& rt.shooter.get().get()!=actor;
 	};
-	bool forced = getIsForcedTimedBlocking(a_blocker) || getIsForcedPerfectBlocking(a_blocker);
-
-	if (!a_blocker->IsPlayerRef() && !forced) {
-		return false;
+	if (!current() || combat::inIFrame(actor) || !current()) return false;
+	const bool player=actor->IsPlayerRef();
+	const bool forced=getIsForcedTimedBlocking(actor) || getIsForcedPerfectBlocking(actor);
+	if (!current() || (!forced && (!player || !actor->IsBlocking() || !isInBlockAngle(actor,projectile)))) return false;
+	const bool parry=settings::bTimedBlockProjectileToggle && (forced || getIsPcTimedBlocking());
+	if (!parry && !settings::bBlockProjectileToggle) return false;
+	const auto& rt=projectile->GetProjectileRuntimeData();
+	float cost=0;
+	if (missile) {
+		if (!rt.spell) return false;
+		if (!forced) cost=rt.spell->CalculateMagickaCost(actor);
+	} else {
+		if (!rt.weaponSource && !rt.ammoSource) return false;
+		if (!forced && rt.weaponSource) cost+=rt.weaponSource->GetAttackDamage();
+		if (!forced && rt.ammoSource) cost+=rt.ammoSource->data.damage;
 	}
-	if ((isInBlockAngle(a_blocker, a_projectile) && a_blocker->IsBlocking())
-		|| forced
-		) {
-		// evaluate cost
-			float cost = 0;
-		if (forced) { // forced projectile block, no cost
-			cost = 0;
-		} else if (a_projectile->GetProjectileRuntimeData().spell) {  // parry spell
-			cost = a_projectile->GetProjectileRuntimeData().spell->CalculateMagickaCost(a_blocker);
-		} else { // parry arrow
-			auto launcher = a_projectile->GetProjectileRuntimeData().weaponSource;
-			auto ammo = a_projectile->GetProjectileRuntimeData().ammoSource;
-			if (launcher) {
-				cost += launcher->GetAttackDamage();
-			}
-			if (ammo) {
-				cost += ammo->data.damage;
-			}
-		}
-		
-		if (!std::isfinite(cost) || cost<0) return false;
-		//try timed block
-		if (settings::bTimedBlockProjectileToggle) {
-			if (tryParryProjectile(a_blocker, a_projectile, a_projectile_collidable, cost, forced)) {
-				return accepted();
-			}
-		}  
-			
-		//try regular block(that depletes magicka)
-		if (settings::bBlockProjectileToggle) {
-			if (tryBlockProjectile(a_blocker, a_projectile, cost)) return accepted();
-		}
-	}
-		
-	return false;
+	if (!std::isfinite(cost) || cost<0 || !current()) return false;
+	auto values=actor->AsActorValueOwner();
+	if (!values) return false;
+	const float pool=cost>0 ? values->GetActorValue(RE::ActorValue::kMagicka) : 0;
+	if (!std::isfinite(pool) || !current()) return false;
+	const bool affordable=pool>=cost;
+	// A timed block without enough magicka absorbs the projectile without reflecting it.
+	if (!affordable && !parry) return false;
+	const float xp=parry ? settings::fTimedBlockProjectileExp : settings::fBlockProjectileExp;
+	if (!queueProjectileBlock(actor,projectile,parry && affordable,xp)) return false;
+	reservation.accepted=true;
+	if (affordable && cost>0) Utils::Actor::damageav(actor,RE::ActorValue::kMagicka,cost);
+	if (player && parry && current()) OnPcSuccessfulTimedBlock();
+	return true;
 }
 
 bool blockHandler::queueProjectileBlock(RE::Actor* actor, RE::Projectile* projectile, bool deflect, float experience)
 {
+	if (!actor || !projectile) return false;
 	// Havok still owns the collision collector on this stack; mutate projectiles after returning to the owner update.
 	const auto projectileHandle = projectile->GetHandle();
-	return CombatRuntime::get().schedule(0,[this,projectileHandle,actorHandle=actor->GetHandle(),deflect,experience,generation=blockGeneration] {
+	const auto originalShooter=projectile->GetProjectileRuntimeData().shooter;
+	return CombatRuntime::get().schedule(0,[this,projectileHandle,actorHandle=actor->GetHandle(),originalShooter,deflect,experience,generation=projectileGeneration] {
 #if VC_COMBAT_TRACE
 		VC_TRACE_SCOPE(CombatTrace::EventKind::ProjectileApply, 0, CombatRuntime::get().session());
 #endif
-		if (generation != blockGeneration) return;
+		if (generation != projectileGeneration) return;
 		struct Cleanup {
 			blockHandler& owner; RE::ObjectRefHandle handle; std::uint64_t generation;
-			~Cleanup() { if (generation == owner.blockGeneration) owner.pendingProjectiles.erase(handle); }
+			~Cleanup() { if (generation == owner.projectileGeneration) owner.pendingProjectiles.erase(handle); }
 		} cleanup{*this,projectileHandle,generation};
 		auto projectileRef = projectileHandle.get();
 		auto actorRef = actorHandle.get();
+		const auto actorCurrent = [&] {
+			if (generation != projectileGeneration || !actorRef) return false;
+			auto current = actorHandle.get();
+			return current && current.get() == actorRef.get() && !current->IsDeleted() &&
+				!current->IsDisabled() && current->Is3DLoaded() && !Utils::Actor::isDead(current.get());
+		};
 		auto* target = projectileRef ? projectileRef->AsProjectile() : nullptr;
-		if (target) {
-			const auto& rt = target->GetProjectileRuntimeData();
-			if (!rt.flags.any(RE::Projectile::Flags::kDestroyed) && !rt.flags.any(RE::Projectile::Flags::kFading)) {
-				if (!deflect) RE::Offset::destroyProjectile(target);
-				else if (actorRef && target->Is3DLoaded()) {
-					auto shooter = rt.shooter.get();
-					ValhallaUtils::resetProjectileOwner(target,actorRef.get());
-					if (shooter && shooter->Is3DLoaded()) ValhallaUtils::RetargetProjectile(target,shooter.get());
-					else ValhallaUtils::ReflectProjectile(target);
-				}
-			}
+		if (!actorCurrent() || !target || target->IsDeleted() || target->IsDisabled()) return;
+		if (target->GetProjectileRuntimeData().flags.any(RE::Projectile::Flags::kDestroyed) ||
+			target->GetProjectileRuntimeData().flags.any(RE::Projectile::Flags::kFading)) return;
+		if (!target->Is3DLoaded() || target->GetProjectileRuntimeData().shooter!=originalShooter) return;
+		if (!deflect || !combat::validVelocity(target->GetProjectileRuntimeData().linearVelocity)) {
+			RE::Offset::destroyProjectile(target);
+		} else {
+			if (!ValhallaUtils::resetProjectileOwner(target,actorRef.get())) return;
+			auto current = projectileHandle.get();
+			if (!actorCurrent() || !current || current->AsProjectile()!=target || target->IsDeleted() ||
+				target->IsDisabled() || !target->Is3DLoaded()) return;
+			const auto& flags = target->GetProjectileRuntimeData().flags;
+			if (flags.any(RE::Projectile::Flags::kDestroyed) || flags.any(RE::Projectile::Flags::kFading)) return;
+			auto shooter=originalShooter.get();
+			if (shooter && !shooter->IsDeleted() && !shooter->IsDisabled() && shooter->Is3DLoaded())
+				ValhallaUtils::RetargetProjectile(target,shooter.get());
+			else ValhallaUtils::ReflectProjectile(target);
 		}
-		if (generation != blockGeneration || !actorRef || !actorRef->Is3DLoaded() || Utils::Actor::isDead(actorRef.get())) return;
+		if (!actorCurrent()) return;
 		if (actorRef->IsPlayerRef()) if (auto player=RE::PlayerCharacter::GetSingleton()) player->AddSkillExperience(RE::ActorValue::kBlock,experience);
+		if (!actorCurrent()) return;
 		if (actorRef->IsBlocking()) actorRef->NotifyAnimationGraph("BlockHitStart");
+		if (!actorCurrent()) return;
 		playBlockEffects(actorRef.get(),nullptr,blockType::timed);
 	}) != 0;
 }
@@ -431,7 +457,9 @@ bool blockHandler::processMeleeTimedBlock(RE::Actor* a_blocker, RE::Actor* a_att
 #if VC_COMBAT_TRACE
 	VC_TRACE_SCOPE(CombatTrace::EventKind::TimedBlock, 0, CombatRuntime::get().session());
 #endif
-	if (!isInBlockAngle(a_blocker, a_attacker)) return false;
+	const BlockActor blocker(a_blocker), attacker(a_attacker);
+	const auto current = [&] { return blocker.current(a_blocker) && attacker.current(a_attacker); };
+	if (!current() || !isInBlockAngle(a_blocker, a_attacker)) return false;
 
 	if (!a_forced && !a_forcedPerfect) { // perform checks if it's not forced
 		if (!a_blocker->IsPlayerRef()) return false;
@@ -443,6 +471,7 @@ bool blockHandler::processMeleeTimedBlock(RE::Actor* a_blocker, RE::Actor* a_att
 		return false;
 	}
 
+	if (!current()) return true;
 	bool isPerfectblock = a_forcedPerfect || (a_blocker->IsPlayerRef() && this->getIsPcPerfectBlocking());
 
 	if (a_blocker->IsPlayerRef()) {
@@ -462,6 +491,7 @@ bool blockHandler::processMeleeTimedBlock(RE::Actor* a_blocker, RE::Actor* a_att
 	}
 	
 	float reflectedDamage = 0;
+	if (!current()) return true;
 	auto blockerWeapon = Utils::Actor::getWieldingWeapon(a_blocker);
 	if (blockerWeapon) {
 		reflectedDamage = blockerWeapon->GetAttackDamage();//get attack damage of blocker's weapon
@@ -471,6 +501,7 @@ bool blockHandler::processMeleeTimedBlock(RE::Actor* a_blocker, RE::Actor* a_att
 	inlineUtils::offsetRealDamage(reflectedDamage, a_blocker, a_attacker);
 	float stunDmg = reflectedDamage;
 	stunHandler::GetSingleton()->processStunDamage(stunHandler::STUNSOURCE::timedBlock, nullptr, a_blocker, a_attacker, stunDmg);
+	if (!current()) return true;
 
 
 	if (isPerfectblock) {
@@ -479,10 +510,13 @@ bool blockHandler::processMeleeTimedBlock(RE::Actor* a_blocker, RE::Actor* a_att
 		playBlockEffects(a_blocker, a_attacker, blockType::timed);
 	}
 
+	if (!current()) return true;
 	if (isPerfectblock) {//stagger opponent immediately on perfect block.
 		//reactionHandler::triggerRecoil(a_attacker, reactionHandler::reactionType::kLarge);
 		reactionHandler::triggerStagger(a_blocker, a_attacker, reactionHandler::reactionType::kMedium);
+		if (!blocker.current(a_blocker)) return true;
 		debuffHandler::GetSingleton()->stopDebuff(a_blocker);
+		if (!blocker.current(a_blocker)) return true;
 		Utils::Actor::refillActorValue(a_blocker, RE::ActorValue::kStamina); //perfect blocking completely restores actor value.
 	}
 	else {
@@ -490,17 +524,20 @@ bool blockHandler::processMeleeTimedBlock(RE::Actor* a_blocker, RE::Actor* a_att
 		RE::InventoryEntryData* attackerWeapon = a_attacker->GetAttackingWeapon();
 		
 		hitData.Populate(a_attacker, a_blocker, attackerWeapon);
+		if (!current()) return true;
 		Utils::Actor::damageav(a_blocker, RE::ActorValue::kStamina,
 			hitData.totalDamage * getBlockStaminaCostMult(a_blocker, a_attacker, hitData.flags) * settings::fTimedBlockStaminaCostMult);
-			staminaHandler::checkStamina(a_blocker);
+		if (!blocker.current(a_blocker)) return true;
+		staminaHandler::checkStamina(a_blocker);
 		
 	}
 
+	if (!blocker.current(a_blocker)) return true;
 	if (EldenCounterCompatibility::on) {
 		EldenCounterCompatibility::triggerCounter(a_blocker);
 	}
 	
-	a_blocker->NotifyAnimationGraph("BlockHitStart");
+	if (blocker.current(a_blocker)) a_blocker->NotifyAnimationGraph("BlockHitStart");
 
 	return true;
 }
@@ -508,7 +545,7 @@ bool blockHandler::processMeleeTackle(RE::Actor* a_tackler, RE::Actor* a_attacke
 #if VC_COMBAT_TRACE
 	VC_TRACE_SCOPE(CombatTrace::EventKind::Tackle, 0, CombatRuntime::get().session());
 #endif
-	if (!a_tackler->IsPlayerRef()) {
+	if (!a_tackler || !a_attacker || !a_tackler->IsPlayerRef()) {
 		return false;
 	}
 
@@ -520,8 +557,11 @@ bool blockHandler::processMeleeTackle(RE::Actor* a_tackler, RE::Actor* a_attacke
 		return false;
 	}
 
+	const BlockActor tackler(a_tackler), attacker(a_attacker);
+	if (!tackler.current(a_tackler) || !attacker.current(a_attacker)) return false;
 	a_attacker->NotifyAnimationGraph("recoillargestart");
-	playBlockEffects(a_tackler, a_attacker, blockHandler::tackle);
+	if (tackler.current(a_tackler) && attacker.current(a_attacker))
+		playBlockEffects(a_tackler, a_attacker, blockHandler::tackle);
 	
 	return true;
 }
@@ -546,6 +586,11 @@ PRECISION_API::PreHitCallbackReturn blockHandler::precisionPrehitCallbackFunc(co
 	}
 
 	RE::Actor* targetActor = target->As<RE::Actor>();
+	if (!targetActor || attacker==targetActor) return ret;
+	combat::MeleeContact contact(attacker,targetActor);
+	if (contact.duplicate) { ret.bIgnoreHit=true; return ret; }
+	combat::ActorPin source(attacker), victim(targetActor);
+	if (!source.current() || !victim.current() || combat::inIFrame(targetActor)) return ret;
 
 	if (settings::bTimedBlockToggle 
 		&& blockHandler::GetSingleton()
@@ -553,8 +598,9 @@ PRECISION_API::PreHitCallbackReturn blockHandler::precisionPrehitCallbackFunc(co
 			blockHandler::GetSingleton()->getIsForcedTimedBlocking(targetActor), 
 			blockHandler::GetSingleton()->getIsForcedPerfectBlocking(targetActor))) {
 		ret.bIgnoreHit = true;
+		return ret;
 	}
-	if (settings::bTackleToggle 
+	if (settings::bTackleToggle && source.current() && victim.current() && targetActor->AsActorState()
 		&& targetActor->AsActorState()->GetAttackState() != RE::ATTACK_STATE_ENUM::kNone) {
 		if (blockHandler::GetSingleton()->processMeleeTackle(targetActor, attacker)) {
 			ret.bIgnoreHit = true;
@@ -600,31 +646,42 @@ void blockHandler::playBlockSFX(RE::Actor* blocker, blockType blockType, bool bl
 	}
 }
 void blockHandler::playBlockVFX(RE::Actor* blocker, blockType blockType, bool blockedWithWeapon){
-		if (!blocker || !blocker->Is3DLoaded() || !data::BlockFX) return;
-	//
+	const BlockActor owner(blocker);
+	if (!owner.current(blocker) || !data::BlockFX) return;
 	auto blockFXNode = RE::Offset::PlaceAtMe(blocker, data::BlockFX, 1, false, false);
-		if (!blockFXNode) return;
+	if (!blockFXNode || owner.session != CombatRuntime::get().session()) return;
+	const auto handle = blockFXNode->GetHandle();
+	const auto anchor = handle.get();
+	const auto current = [&] {
+		return owner.session == CombatRuntime::get().session() && anchor.get() == blockFXNode &&
+			handle.get().get() == blockFXNode && !anchor->IsDeleted();
+	};
+	if (!current()) return;
 	std::string node;
 	if (blockedWithWeapon) {
 		node = "WEAPON";
 	} else {
 		node = "SHIELD";
 	}
-	blockFXNode->MoveToNode(blocker, node);
-	RE::Offset::PlaceAtMe(blockFXNode, data::BlockSpark, 1, false, false);
-	RE::Offset::PlaceAtMe(blockFXNode, data::BlockSparkFlare, 1, false, false);
-	switch (blockType) {
-	case blockType::guardBreaking:
-	case blockType::perfect:
-		RE::Offset::PlaceAtMe(blockFXNode, data::BlockSparkRing, 1, false, false);
+	if (owner.current(blocker) && anchor->MoveToNode(blocker, node)) {
+		auto spawn = [&](RE::TESForm* effect) {
+			if (effect && current() && owner.current(blocker))
+				RE::Offset::PlaceAtMe(anchor.get(), effect, 1, false, false);
+		};
+		spawn(data::BlockSpark);
+		spawn(data::BlockSparkFlare);
+		if (blockType == blockType::guardBreaking || blockType == blockType::perfect)
+			spawn(data::BlockSparkRing);
 	}
-	blockFXNode->SetDelete(true);
+	if (current()) anchor->SetDelete(true);
 }
 void blockHandler::playBlockScreenShake(RE::Actor* blocker, blockType blockType) {
+	auto* player = RE::PlayerCharacter::GetSingleton();
+	if (!player) return;
 	switch (blockType) {
-	case blockType::guardBreaking:RE::Offset::shakeCamera(1.7, RE::PlayerCharacter::GetSingleton()->GetPosition(), 0.8f); break;
-	case blockType::timed: RE::Offset::shakeCamera(1.5, RE::PlayerCharacter::GetSingleton()->GetPosition(), 0.3f); break;
-	case blockType::perfect: RE::Offset::shakeCamera(1.5, RE::PlayerCharacter::GetSingleton()->GetPosition(), 0.4f); break;
+	case blockType::guardBreaking:RE::Offset::shakeCamera(1.7, player->GetPosition(), 0.8f); break;
+	case blockType::timed: RE::Offset::shakeCamera(1.5, player->GetPosition(), 0.3f); break;
+	case blockType::perfect: RE::Offset::shakeCamera(1.5, player->GetPosition(), 0.4f); break;
 	}
 }
 
@@ -647,19 +704,24 @@ void blockHandler::playBlockSlowTime(blockType blockType) {
 }
 
 void blockHandler::playBlockEffects(RE::Actor* blocker, RE::Actor* attacker, blockType blockType) {
-	//DEBUG("playing effects");
+	const BlockActor owner(blocker), opponent(attacker);
+	const auto current = [&] { return owner.current(blocker) && (!attacker || opponent.current(attacker)); };
+	if (!current()) return;
 	bool shieldEquipped = RE::Offset::getEquippedShield(blocker);
 	if (settings::bTimeBlockSFX) {
 		playBlockSFX(blocker, blockType, !shieldEquipped);
+		if (!current()) return;
 	}
 	if (settings::bTimedBlockScreenShake
 		&&(blocker->IsPlayerRef() || (attacker && attacker->IsPlayerRef()))) {
 		playBlockScreenShake(blocker, blockType);
+		if (!current()) return;
 	}
 
 	if (settings::bTimedBlockSlowTime
 		&&((attacker && attacker->IsPlayerRef()) || blocker->IsPlayerRef())) {
 		playBlockSlowTime(blockType);
+		if (!current()) return;
 	}
 	switch (settings::uTimedBlockSparkType) {
 	case 0:

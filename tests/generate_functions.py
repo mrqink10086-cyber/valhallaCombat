@@ -8,12 +8,15 @@ cases = {
     "apply": ("settings.cpp", ["void settings::apply(", "void settings::reapplySettings()"]),
     "counter": ("blockHandler.cpp", ["void blockHandler::EldenCounterCompatibility::triggerCounter(", "void blockHandler::EldenCounterCompatibility::async_removeECTriggerSpell(", "void blockHandler::EldenCounterCompatibility::reset()"]),
     "block": ("blockHandler.cpp", ["void blockHandler::reset()", "void blockHandler::onBlockKeyDown()", "void blockHandler::onBlockKeyUp()", "void blockHandler::processStaminaBlock(", "PRECISION_API::PreHitCallbackReturn blockHandler::precisionPrehitCallbackFunc(", "void blockHandler::update()", "void blockHandler::onPcTimedBlockEnd()", "inline void blockHandler::pcBlockWindowPenalty_update("]),
-    "execution": ("executionHandler.cpp", ["void executionHandler::tryPcExecution()", "executionHandler::Eligibility executionHandler::evaluate(", "bool executionHandler::attemptExecute(", "bool executionHandler::tryAutomatic(", "float executionHandler::openingDamageMultiplier(", "RE::Actor* executionHandler::selectTarget(", "void executionHandler::updatePrompt(", "void executionHandler::queueExecutionIdle(RE::Actor* executor, RE::Actor* victim, RE::TESIdleForm* idle", "void executionHandler::queueExecutionIdle(RE::Actor* executor, RE::Actor* victim, std::vector", "const std::vector<RE::TESIdleForm*>* executionHandler::idlesFor("]),
+    "execution": ("executionHandler.cpp", ["void executionHandler::tryPcExecution()", "executionHandler::Eligibility executionHandler::evaluate(", "bool executionHandler::attemptExecute(", "bool executionHandler::tryAutomatic(", "float executionHandler::openingDamageMultiplier(", "RE::ActorHandle executionHandler::selectTarget(", "void executionHandler::updatePrompt(", "void executionHandler::queueExecutionIdle(RE::Actor* executor, RE::Actor* victim, RE::TESIdleForm* idle", "void executionHandler::queueExecutionIdle(RE::Actor* executor, RE::Actor* victim, std::vector", "const std::vector<RE::TESIdleForm*>* executionHandler::idlesFor("]),
     "debuff": ("debuffHandler.cpp", ["void debuffHandler::update(", "void debuffHandler::stopDebuff("]),
     "owned": ("OwnedEffects.cpp", ["void add(", "void remove(", "void retry(", "bool pending()", "void update()"]),
     "message": ("main.cpp", ["void dispatchLifecycle(", "void onPostLoadGame()", "void MessageHandler("]),
     "self_test_trigger": ("CombatSelfTest.cpp", ["void startManualTrigger("]),
 }
+
+cases["execution"][1].append("void executionHandler::monitorPlayback(")
+cases["execution"][1].append("bool executionHandler::canAutomate(")
 
 def extract(source, marker):
     masked = re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"', lambda match: " " * len(match[0]), source, flags=re.S)
@@ -50,7 +53,8 @@ hooks_source = (root / "src/bin/Hooks.cpp").read_text(encoding="utf-8-sig")
 (output / "heavy_hook.inc").write_text(extract(hooks_source, "float Hook_OnGetAttackStaminaCost::getAttackStaminaCost("), encoding="utf-8")
 
 block_source = (root / "src/bin/blockHandler.cpp").read_text(encoding="utf-8-sig")
-(output / "projectile.inc").write_text(extract(block_source, "bool blockHandler::queueProjectileBlock("), encoding="utf-8")
+(output / "projectile.inc").write_text("\n".join(extract(block_source, "bool blockHandler::"+name+"(")
+    for name in ("processProjectileBlock", "queueProjectileBlock")), encoding="utf-8")
 
 utils_cpp = (root / "src/include/Utils.cpp").read_text(encoding="utf-8-sig")
 utils_header = (root / "src/include/Utils.h").read_text(encoding="utf-8-sig")

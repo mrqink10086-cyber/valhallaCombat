@@ -56,7 +56,7 @@ struct Actor {
  bool Is3DLoaded() { return loaded; } bool IsInKillMove() { return false; }
  Actor* AsActorState() { return this; } bool IsSwimming() { return false; }
  bool IsInCombat() { return inCombat; } bool IsPlayerRef() { return false; } bool IsPlayerTeammate() { return false; }
- void GetGraphVariableBool(const char*,bool& value) { value=downed; }
+ bool GetGraphVariableBool(const char* name,bool& value) { value=downed; return name[0]!='b' || name[1]!='I'; }
 };
 namespace Offset { inline float dt=0; inline float* g_deltaTime=&dt; }
 }
@@ -86,6 +86,7 @@ struct reactionHandler {
 };
 struct ValhallaCombat { enum { stunHandler }; static ValhallaCombat* GetSingleton() { static ValhallaCombat v; return &v; } void activateUpdate(int) {} void deactivateUpdate(int) {} };
 #include "include/stunHandler.h"
+#include "../src/include/CombatGuards.h"
 #include "stun_functions.inc"
 void require(bool value) { if (!value) throw std::runtime_error("stun regression"); }
 int main() {

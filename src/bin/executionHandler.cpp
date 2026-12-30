@@ -19,8 +19,8 @@ void notifyExecution(const char* message)
 void executionHandler::tryPcExecution() {
 	if (!CombatRuntime::get().ready()) return;
 	auto player=RE::PlayerCharacter::GetSingleton();
-	auto target=selectTarget(player);
-	if (target) attemptExecute(player,target);
+	auto target=selectTarget(player).get();
+	if (target) attemptExecute(player,target.get());
 	else {
 		report("No eligible target in front: check health/stun, range, protection and weapon support");
 		notifyExecution(settings::bMenuChinese ? "前方没有可处决目标，请检查血量、破防、距离与动作支持" : "No eligible execution target in front");
@@ -30,7 +30,8 @@ executionHandler::Eligibility executionHandler::evaluate(RE::Actor* executor,RE:
 {
     if (!CombatRuntime::get().ready() || !settings::bStunToggle || !executor || !victim || executor==victim)
         return {false,"Execution disabled or no target"};
-    if (!Utils::Actor::isHumanoid(executor) || Utils::Actor::isDead(executor) || Utils::Actor::isDead(victim) ||
+    if (executor->IsDeleted() || victim->IsDeleted() || executor->IsDisabled() || victim->IsDisabled() ||
+        !Utils::Actor::isHumanoid(executor) || Utils::Actor::isDead(executor) || Utils::Actor::isDead(victim) ||
         !executor->Is3DLoaded() || !victim->Is3DLoaded() || executor->IsInKillMove() || victim->IsInKillMove() ||
         executor->IsOnMount() || victim->IsOnMount()) return {false,"Actor state prevents execution"};
     if (victim->IsPlayerRef() || victim->IsPlayerTeammate() || victim->IsEssential() ||
@@ -38,16 +39,23 @@ executionHandler::Eligibility executionHandler::evaluate(RE::Actor* executor,RE:
     if (!executor->IsHostileToActor(victim)) return {false,"Target is not hostile"};
     if (checkPending && (pending.contains(executor->GetHandle()) || pending.contains(victim->GetHandle())))
         return {false,"Execution already pending"};
-    if (victim->AsMagicTarget()->HasEffectWithArchetype(RE::MagicTarget::Archetype::kParalysis)) return {false,"Target is paralyzed"};
+    auto magic=victim->AsMagicTarget();
+    if (!magic || magic->HasEffectWithArchetype(RE::MagicTarget::Archetype::kParalysis)) return {false,"Target is paralyzed"};
     auto a=executor->GetActorRuntimeData().currentProcess, b=victim->GetActorRuntimeData().currentProcess;
     if (!a || !b || !a->InHighProcess() || !b->InHighProcess()) return {false,"Actors not in high process"};
-    if (executor->GetPosition().GetDistance(victim->GetPosition())>=250 ||
-        executor->GetHeadingAngle(victim->GetPosition(),true)>70) return {false,"Target out of range or behind executor"};
+    const float distance=executor->GetPosition().GetDistance(victim->GetPosition());
+    const float angle=executor->GetHeadingAngle(victim->GetPosition(),true);
+    if (!std::isfinite(distance) || !std::isfinite(angle) || distance>=250 || std::abs(angle)>70)
+        return {false,"Target out of range or behind executor"};
+    if (combat::inIFrame(executor) || combat::inIFrame(victim)) return {false,"Dodge in progress"};
     bool unknown=false;
     if (!executor->HasLineOfSight(victim,unknown)) return {false,"No line of sight"};
     const auto tier=encounters::classify(victim).tier;
     const float maximum=victim->GetActorValueMax(RE::ActorValue::kHealth);
-    const float health=victim->AsActorValueOwner()->GetActorValue(RE::ActorValue::kHealth);
+    auto values=victim->AsActorValueOwner();
+    if (!values) return {false,"Missing health data"};
+    const float health=values->GetActorValue(RE::ActorValue::kHealth);
+    if (!std::isfinite(health) || health<=0 || !std::isfinite(maximum) || maximum<=0) return {false,"Invalid health"};
     const float fraction=maximum>0 && std::isfinite(maximum) ? health/maximum : 2.0f;
     if (!encounters::canFinish(tier,stunHandler::GetSingleton()->getIsStunBroken(victim),fraction,settings::fExecutionHealthThreshold))
         return {false,tier==encounters::Tier::normal ? "Requires broken stun or low health" : "Elite/boss requires low health"};
@@ -56,41 +64,49 @@ executionHandler::Eligibility executionHandler::evaluate(RE::Actor* executor,RE:
         return {false,"No supported idle for this race and weapon"};
     return {true,"Ready for execution"};
 }
-bool executionHandler::attemptExecute(RE::Actor* executor,RE::Actor* victim)
+bool executionHandler::attemptExecute(RE::Actor* executor,RE::Actor* victim,bool automatic)
 {
+    if (!executor || !victim || !CombatRuntime::get().ready()) return false;
+    combat::ActorPin actor(executor), target(victim);
+    if (!actor.current() || !target.current()) return false;
     const auto eligibility=evaluate(executor,victim);
     report(eligibility.reason);
-    if (!eligibility.allowed) return false;
+    if (!eligibility.allowed || !actor.current() || !target.current()) return false;
     const auto before=queued;
-    queueExecutionIdle(executor,victim,*idlesFor(executor,victim),1);
+    const auto* idles=idlesFor(executor,victim);
+    if (!idles) return false;
+    queueExecutionIdle(executor,victim,*idles,automatic);
     return queued!=before;
+}
+bool executionHandler::canAutomate(RE::Actor* executor)
+{
+    return executor && (executor->IsPlayerRef() ? settings::bAutoExecution :
+        executor->IsPlayerTeammate() && settings::bFollowerAutoExecution);
 }
 bool executionHandler::tryAutomatic(RE::Actor* executor,RE::Actor* victim)
 {
-    if (!executor || (executor->IsPlayerRef() ? !settings::bAutoExecution :
-        executor->IsPlayerTeammate() && !settings::bFollowerAutoExecution)) return false;
-    return attemptExecute(executor,victim);
+    return CombatRuntime::get().ready() && canAutomate(executor) && attemptExecute(executor,victim,true);
 }
 float executionHandler::openingDamageMultiplier(RE::Actor* victim)
 {
     return settings::bStunToggle && stunHandler::GetSingleton()->getIsStunBroken(victim) &&
         encounters::classify(victim).tier!=encounters::Tier::normal ? settings::fBossOpeningDamageMult : 1.0f;
 }
-RE::Actor* executionHandler::selectTarget(RE::Actor* player)
+RE::ActorHandle executionHandler::selectTarget(RE::Actor* player)
 {
-    if (!player) return nullptr;
+    if (!player) return {};
     if (auto crosshair=RE::CrosshairPickData::GetSingleton()) {
         auto reference=crosshair->GetActiveTarget().get();
         auto actor=reference ? reference->As<RE::Actor>() : nullptr;
-        if (evaluate(player,actor).allowed) return actor;
+        if (evaluate(player,actor).allowed) return actor->GetHandle();
     }
-    RE::Actor* selected=nullptr;
+    RE::ActorHandle selected{};
     float best=std::numeric_limits<float>::max();
     if (auto processes=RE::ProcessLists::GetSingleton()) processes->ForEachHighActor([&](RE::Actor* actor) {
         if (evaluate(player,actor).allowed) {
             const float score=std::abs(player->GetHeadingAngle(actor->GetPosition(),true))*4+
                 player->GetPosition().GetDistance(actor->GetPosition());
-            if (score<best) { best=score; selected=actor; }
+            if (score<best) { best=score; selected=actor->GetHandle(); }
         }
         return RE::BSContainer::ForEachResult::kContinue;
     });
@@ -102,14 +118,20 @@ void executionHandler::updatePrompt(float delta)
     if (promptCountdown>0) return;
     promptCountdown=0.25f;
     auto player=RE::PlayerCharacter::GetSingleton();
-    auto eligible=selectTarget(player);
-    RE::Actor* diagnostic=eligible;
+    auto eligible=selectTarget(player).get();
+    auto diagnostic=eligible;
     if (!diagnostic) if (auto crosshair=RE::CrosshairPickData::GetSingleton()) {
         auto reference=crosshair->GetActiveTarget().get();
-        diagnostic=reference ? reference->As<RE::Actor>() : nullptr;
+        if (auto* actor=reference ? reference->As<RE::Actor>() : nullptr)
+            diagnostic=actor->GetHandle().get();
     }
     std::string info="No target";
-    if (diagnostic) info=fmt::format("{}: {} / {}",diagnostic->GetName(),encounters::describe(encounters::classify(diagnostic)),evaluate(player,diagnostic).reason);
+    if (diagnostic && !diagnostic->IsDeleted() && !diagnostic->IsDisabled() && diagnostic->Is3DLoaded()) {
+        const auto* name=diagnostic->GetName();
+        const std::string label=name ? name : "";
+        const auto tier=encounters::classify(diagnostic.get());
+        info=fmt::format("{}: {} / {}",label.c_str(),encounters::describe(tier),evaluate(player,diagnostic.get()).reason);
+    }
     { std::lock_guard lock(statusMutex); targetInfo=std::move(info); }
     const auto handle=eligible ? eligible->GetHandle() : RE::ActorHandle{};
     if (eligible && handle!=promptTarget && settings::bExecutionPrompt) {
@@ -121,7 +143,7 @@ void executionHandler::updatePrompt(float delta)
     promptTarget=handle;
 }
 
-void executionHandler::queueExecutionIdle(RE::Actor* executor, RE::Actor* victim, RE::TESIdleForm* idle, int = 1)
+void executionHandler::queueExecutionIdle(RE::Actor* executor, RE::Actor* victim, RE::TESIdleForm* idle, bool automatic)
 {
 	if (!idle || !evaluate(executor,victim).allowed) return;
 	const auto a = executor->GetHandle(), b = victim->GetHandle();
@@ -130,33 +152,62 @@ void executionHandler::queueExecutionIdle(RE::Actor* executor, RE::Actor* victim
 	const auto weapon = Utils::Actor::getWieldingWeapon(executor);
 	const auto weaponID = weapon ? weapon->GetFormID() : 0;
 	pending.insert(a); pending.insert(b);
-	const auto ticket = CombatRuntime::get().schedule(0, [this, a, b, idle, race, weaponID] {
+	const auto session = CombatRuntime::get().session();
+	const auto ticket = CombatRuntime::get().schedule(0, [this, a, b, idleID=idle->GetFormID(), race, weaponID, session, automatic] {
+		if (session != CombatRuntime::get().session()) return;
 		auto attacker = a.get(); auto target = b.get();
 		bool keepPending=false;
-		const auto release=std::unique_ptr<executionHandler,std::function<void(executionHandler*)>>(this,[&keepPending,a,b](executionHandler* self) {
-			if (!keepPending) { self->pending.erase(a); self->pending.erase(b); }
+		const auto release=std::unique_ptr<executionHandler,std::function<void(executionHandler*)>>(this,[&keepPending,a,b,session](executionHandler* self) {
+			if (!keepPending && session == CombatRuntime::get().session()) { self->pending.erase(a); self->pending.erase(b); }
 		});
+		const auto current = [&] {
+			if (!CombatRuntime::get().ready() || session != CombatRuntime::get().session()) return false;
+			auto x=a.get(), y=b.get();
+			return x && y && x.get()==attacker.get() && y.get()==target.get() &&
+				!x->IsDeleted() && !y->IsDeleted() && !x->IsDisabled() && !y->IsDisabled() &&
+				x->Is3DLoaded() && y->Is3DLoaded();
+		};
 		report("Cancelled: execution preconditions changed before playback");
-		if (!attacker || !target || !evaluate(attacker.get(),target.get(),false).allowed || target->GetRace()!=race) return;
+		if (!current() || !evaluate(attacker.get(),target.get(),false).allowed || !current() || target->GetRace()!=race) return;
+		auto currentWeapon = Utils::Actor::getWieldingWeapon(attacker.get());
+		if ((currentWeapon ? currentWeapon->GetFormID() : 0) != weaponID || !current()) return;
+		if (automatic && !canAutomate(attacker.get())) return;
+		const auto pool=idlesFor(attacker.get(),target.get());
+		auto selected=RE::TESForm::LookupByID<RE::TESIdleForm>(idleID);
+		if (!selected || !pool || std::find(pool->begin(),pool->end(),selected)==pool->end() || !current()) return;
 		auto process = attacker->GetActorRuntimeData().currentProcess;
 		auto targetProcess = target->GetActorRuntimeData().currentProcess;
-		auto currentWeapon = Utils::Actor::getWieldingWeapon(attacker.get());
-		if (!process || !process->InHighProcess() || !targetProcess || !targetProcess->InHighProcess() ||
-			(currentWeapon ? currentWeapon->GetFormID() : 0) != weaponID) return;
-		const bool accepted = RE::Offset::playPairedIdle(process, attacker.get(), RE::DEFAULT_OBJECT::kActionIdle, idle, true, false, target.get());
+		if (!process || !process->InHighProcess() || !targetProcess || !targetProcess->InHighProcess()) return;
+		const bool accepted = RE::Offset::playPairedIdle(process, attacker.get(), RE::DEFAULT_OBJECT::kActionIdle, selected, true, false, target.get());
+		if (!current()) return;
 		logger::debug("Execution {} -> {} engine accepted={}", attacker->GetFormID(), target->GetFormID(), accepted);
 		report(accepted?"Execution accepted by engine":"Execution rejected by engine");
 		if (accepted) {
-			keepPending=CombatRuntime::get().schedule(0.5f, [this, a, b] { pending.erase(a); pending.erase(b); })!=0;
+			keepPending=CombatRuntime::get().schedule(0.5f, [this, a, b, session] {
+				monitorPlayback(a,b,session,0);
+			})!=0;
 		}
 	});
 	if (ticket) { ++queued; report("Execution queued; playback not yet confirmed"); } else { pending.erase(a); pending.erase(b); report("Execution request cancelled with session"); }
 }
-void executionHandler::queueExecutionIdle(RE::Actor* executor, RE::Actor* victim, std::vector<RE::TESIdleForm*> idles, int i = 1)
+void executionHandler::monitorPlayback(RE::ActorHandle a, RE::ActorHandle b, std::uint64_t session, unsigned poll)
+{
+	if (session!=CombatRuntime::get().session() || !pending.contains(a) || !pending.contains(b)) return;
+	auto x=a.get(), y=b.get();
+	const auto loaded=[](const auto& actor) {
+		return actor && !actor->IsDeleted() && !actor->IsDisabled() && actor->Is3DLoaded();
+	};
+	// Only release our own reservation. Another mod may own the animation or controls.
+	if (poll<58 && loaded(x) && loaded(y) && (x->IsInKillMove() || y->IsInKillMove()) &&
+		CombatRuntime::get().schedule(0.25f,[this,a,b,session,poll]{ monitorPlayback(a,b,session,poll+1); })) return;
+	if (session==CombatRuntime::get().session()) { pending.erase(a); pending.erase(b); }
+}
+
+void executionHandler::queueExecutionIdle(RE::Actor* executor, RE::Actor* victim, std::vector<RE::TESIdleForm*> idles, bool automatic)
 {
 	std::erase(idles, nullptr);
 	if (idles.empty()) { logger::warn("No execution idle for this race/weapon combination"); return; }
-	queueExecutionIdle(executor, victim, *inlineUtils::select_randomly(idles.begin(), idles.end()), i);
+	queueExecutionIdle(executor, victim, *inlineUtils::select_randomly(idles.begin(), idles.end()), automatic);
 }
 
 const std::vector<RE::TESIdleForm*>* executionHandler::idlesFor(RE::Actor* executor,RE::Actor* victim)

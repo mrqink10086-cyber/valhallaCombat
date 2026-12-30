@@ -44,7 +44,8 @@ public:
 
 	
 private:
-    std::unordered_set<RE::ObjectRefHandle> pendingProjectiles;
+    std::unordered_map<RE::ObjectRefHandle,RE::ActorHandle> pendingProjectiles;
+    std::uint64_t projectileGeneration{};
     bool queueProjectileBlock(RE::Actor* actor, RE::Projectile* projectile, bool deflect, float experience);
 	enum blockWindowPenaltyLevel {
 		none = 0,
@@ -103,7 +104,7 @@ public:
 	/// of block, and the blocker's status.
 	/// </summary>
 	/// <returns>Whether the projectile is blocked, parried, or deflected.</returns>
-	bool processProjectileBlock(RE::Actor* a_blocker, RE::Projectile* a_projectile, RE::hkpCollidable* a_projectile_collidable);
+	bool processProjectileBlock(RE::Actor* blocker, RE::Projectile* projectile, bool missile);
 
 
 	/// <summary>
@@ -144,38 +145,7 @@ private:
 	/// <param name="a_realDamage"></param>
 	void processStaminaBlock(RE::Actor* a_blocker, RE::Actor* a_aggressor, REX::EnumSet<RE::HitData::Flag, std::uint32_t> a_hitFlag, RE::HitData& a_hitData);
 	
-	/// <summary>
-	/// Attempt to block an incoming arrow projectile for the blocker.
-	/// Block is successful if the blocker has enough magicka.
-	/// </summary>
-	/// <param name="a_blocker">actor blocking the projectile</param>
-	/// <param name="a_projectile">incoming projectile</param>
-	/// <returns>Whether the block is successful.</returns>
-	bool tryBlockProjectile_Arrow(RE::Actor* a_blocker, RE::Projectile* a_projectile);
 
-	/// <summary>
-	/// Attempt to block an incoming spell projectile for the blocker.
-	/// Block is successful if the blocker has enough magicka.
-	/// </summary>
-	/// <param name="a_blocker">actor blocking the projectile</param>
-	/// <param name="a_projectile">incoming projectile</param>
-	/// <returns>Whether the block is successful.</returns>
-	bool tryBlockProjectile(RE::Actor* a_blocker, RE::Projectile* a_projectile, float a_cost);
-	
-	/// <summary>
-	/// Attempt to parry(timed-block) an incoming spell projectile for the blocker. Conditionally deflect the projectile if the blocker has enough magicka.
-	/// Parry is successful if:
-	/// 1. the blocker is timed blocking.
-	/// 2. the projectile is in the blocker's block angle.
-	/// Projectile deflection is successful if:
-	/// 1. the blocker has enough magicka.
-	/// On successful projectile deflection, blocker loses magicka required to deflect.
-	/// </summary>
-	/// <param name="a_blocker">the actor blocking the projectile</param>
-	/// <param name="a_projectile">the incoming projectile</param>
-	/// <param name="a_projectile_collidable">havok collidable of the projectile</param>
-	/// <returns>Whether the parry is successful, regardless of whether deflection is successful.</returns>
-	bool tryParryProjectile(RE::Actor* a_blocker, RE::Projectile* a_projectile, RE::hkpCollidable* a_projectile_collidable, float a_cost, bool a_forced);
 	
 	
 

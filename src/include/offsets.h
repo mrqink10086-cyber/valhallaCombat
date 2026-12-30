@@ -92,6 +92,7 @@ namespace RE
 			REL::Relocation<func_t> func{ RELOCATION_ID(55672, 56203) };
 			auto vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
 
+			if (!vm || !self || !a_form) return nullptr;
 			return func(vm, frame, self, a_form, count, forcePersist, initiallyDisabled);
 		};
 		

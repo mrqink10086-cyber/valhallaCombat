@@ -42,7 +42,7 @@ struct AttackData {
 struct HighProcess { AttackData* attackData{}; };
 struct CurrentProcess { HighProcess* high{}; };
 struct ActorRuntimeData { CurrentProcess* currentProcess{}; };
-struct Weapon { bool IsMelee() const { return true; } };
+struct Weapon { bool melee=true; bool IsMelee() const { return melee; } };
 struct Actor {
 	bool player{};
 	bool inDebuff{};
@@ -54,7 +54,11 @@ struct Actor {
 	ActorRuntimeData& GetActorRuntimeData() { return runtime; }
 	ActorValueOwner* AsActorValueOwner() { return &values; }
 	float GetPermanentActorValue(ActorValue value) { return values.GetPermanentActorValue(value); }
-	bool GetGraphVariableBool(const char*, bool& value) const { value = false; return true; }
+	bool dodge{};
+	bool IsDeleted() const { return false; }
+	bool IsDisabled() const { return false; }
+	bool Is3DLoaded() const { return true; }
+	bool GetGraphVariableBool(const char*, bool& value) const { value = dodge; return true; }
 };
 struct HitData {
 	enum class Flag { kBlocked, kBash, kPowerAttack };
@@ -197,6 +201,7 @@ public:
 	void processHit(RE::Actor*, RE::Actor*, RE::HitData&);
 };
 
+#include "../src/include/CombatGuards.h"
 #include "combat_functions.inc"
 
 namespace {
@@ -302,6 +307,12 @@ int main()
 		hit.totalDamage = 12.0f;
 		hit.weapon = &weapon;
 		hitProcessor processor;
+		victim.dodge=true;
+		processor.processHit(&attacker,&victim,hit);
+		victim.dodge=false; weapon.melee=false;
+		processor.processHit(&attacker,&victim,hit);
+		weapon.melee=true;
+		require(!staminaHandler::hitRewards && !reactionHandler::staggers,"dodge and ranged impacts skip melee effects");
 		processor.processHit(&attacker, &victim, hit);
 		processor.processHit(&attacker, &victim, hit);
 		require(staminaHandler::hitRewards == 1 && attacker.values.stamina == 70.0f, "multiple hit callbacks for one swing grant one reward");

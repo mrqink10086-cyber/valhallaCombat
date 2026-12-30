@@ -1,5 +1,7 @@
 #pragma once
 #include "CombatRuntime.h"
+#include "CombatGuards.h"
+#include "ProjectileAim.h"
 #include "data.h"
 #include "offsets.h"
 #include "bin/ValhallaCombat.hpp"
@@ -74,9 +76,15 @@ namespace inlineUtils
 	@param magnitude: strength of a push.*/
 	inline static void PushActorAway(RE::Actor* causer, RE::Actor* target, float magnitude)
 	{
-		auto targetPoint = causer->GetNodeByName(causer->GetActorRuntimeData().race->bodyPartData->parts[0]->targetName.c_str());
+		if (!causer || !target || !causer->Is3DLoaded() || !target->Is3DLoaded()) return;
+		auto* race = causer->GetRace();
+		auto* part = race && race->bodyPartData ? race->bodyPartData->parts[0] : nullptr;
+		if (!part || part->targetName.empty()) return;
+		auto* targetPoint = causer->GetNodeByName(part->targetName.c_str());
+		auto* process = causer->GetActorRuntimeData().currentProcess;
+		if (!targetPoint || !process) return;
 		RE::NiPoint3 vec = targetPoint->world.translate;
-		RE::Offset::pushActorAway(causer->GetActorRuntimeData().currentProcess, target, vec, magnitude);
+		RE::Offset::pushActorAway(process, target, vec, magnitude);
 	}
 
 	inline void SetRotationMatrix(RE::NiMatrix3& a_matrix, float sacb, float cacb, float sb)
@@ -241,22 +249,25 @@ public:
 	static void playSound(RE::Actor* a, RE::BGSSoundDescriptorForm* a_descriptor, float a_volumeOverride = 1)
 	{
 		if (!a || !a_descriptor) return;
+		auto* audio = RE::BSAudioManager::GetSingleton();
+		RE::NiPointer<RE::NiAVObject> node{ a->Get3D() };
+		if (!audio || !node) return;
 		RE::BSSoundHandle handle;
 		handle.soundID = static_cast<uint32_t>(-1);
 		handle.assumeSuccess = false;
 		handle.state = RE::BSSoundHandle::AssumedState::kInitialized;
 
-		RE::Offset::soundHelper_a(RE::BSAudioManager::GetSingleton(), &handle, a_descriptor->GetFormID(), 16);
+		RE::Offset::soundHelper_a(audio, &handle, a_descriptor->GetFormID(), 16);
 		if (RE::Offset::set_sound_position(&handle, a->data.location.x, a->data.location.y, a->data.location.z)) {
 			handle.SetVolume(a_volumeOverride);
-			RE::Offset::soundHelper_b(&handle, a->Get3D());
+			RE::Offset::soundHelper_b(&handle, node.get());
 			RE::Offset::soundHelper_c(&handle);
 		}
 	}
 
 	static void playSound(RE::Actor* a, std::vector<RE::BGSSoundDescriptorForm*> sounds)
 	{
-		playSound(a, *inlineUtils::select_randomly(sounds.begin(), sounds.end()));
+		if (!sounds.empty()) playSound(a, *inlineUtils::select_randomly(sounds.begin(), sounds.end()));
 	}
 
 	/*
@@ -298,147 +309,56 @@ public:
 		return false;
 	}
 
-		static void resetProjectileOwner(RE::Projectile* a_projectile, RE::Actor* a_actor) {
-		if (!a_projectile || !a_actor) {
-			return;
-		}
-		a_projectile->SetActorCause(a_actor->GetActorCause());
-		a_projectile->GetProjectileRuntimeData().shooter = a_actor->GetHandle();
-			RE::CFilter actorFilter{};
+	static bool resetProjectileOwner(RE::Projectile* a_projectile, RE::Actor* a_actor) {
+		if (!a_projectile || !a_actor) return false;
+		const auto session=CombatRuntime::get().session();
+		const auto handle=a_projectile->GetHandle();
+		const auto shooter=a_projectile->GetProjectileRuntimeData().shooter;
+		combat::ActorPin actor(a_actor);
+		const auto current=[&] {
+			if (session!=CombatRuntime::get().session() || !actor.current() ||
+				handle.get().get()!=a_projectile || a_projectile->IsDeleted() ||
+				a_projectile->IsDisabled() || !a_projectile->Is3DLoaded()) return false;
+			const auto& rt=a_projectile->GetProjectileRuntimeData();
+			return rt.shooter==shooter && !rt.flags.any(RE::Projectile::Flags::kDestroyed) &&
+				!rt.flags.any(RE::Projectile::Flags::kFading);
+		};
+		RE::CFilter actorFilter{};
 		a_actor->GetCollisionFilterInfo(actorFilter);
-			auto cell=a_projectile->GetParentCell();
-			auto world=cell?cell->GetbhkWorld():nullptr;
-			if (!world) return;
-			RE::BSWriteLockGuard lock(world->worldLock);
-			auto body=a_projectile->GetProjectileRuntimeData().unk0E0;
-			if (!body || !body->phantom) return;
-			auto phantom=body->phantom;
-			if (phantom->world!=world->GetWorld1()) return;
-			auto& collisionFilterInfo = phantom->GetCollidableRW()->broadPhaseHandle.collisionFilterInfo.filter;
-		collisionFilterInfo &= (0x0000FFFF);
-		collisionFilterInfo |= (actorFilter.filter << 16);
+		if (!current()) return false;
+		auto cause=a_actor->GetActorCause();
+		if (!current()) return false;
+		a_projectile->SetActorCause(cause);
+		if (!current()) return false;
+		a_projectile->GetProjectileRuntimeData().shooter=a_actor->GetHandle();
+		auto cell=a_projectile->GetParentCell();
+		auto world=cell?cell->GetbhkWorld():nullptr;
+		if (!world || !(actorFilter.filter & 0xFFFF0000u)) return true;
+		RE::BSWriteLockGuard lock(world->worldLock);
+		auto body=a_projectile->GetProjectileRuntimeData().unk0E0;
+		if (!body || !body->phantom || body->phantom->world!=world->GetWorld1()) return true;
+		auto& filter=body->phantom->GetCollidableRW()->broadPhaseHandle.collisionFilterInfo.filter;
+		filter=(filter & 0xFFFFu) | (actorFilter.filter & 0xFFFF0000u);
+		return true;
 	}
 
-	static inline bool ApproximatelyEqual(float A, float B)
+	static void applyTrajectory(RE::Projectile* p, RE::NiPoint3 velocity, RE::TESObjectREFR* target)
 	{
-		return ((A - B) < FLT_EPSILON) && ((B - A) < FLT_EPSILON);
+		if (!combat::validVelocity(velocity)) return;
+		auto& rt=p->GetProjectileRuntimeData();
+		rt.desiredTarget=target ? target->GetHandle() : RE::ObjectRefHandle{};
+		rt.linearVelocity=velocity;
+		velocity.Unitize();
+		p->data.angle.x=std::asin(std::clamp(velocity.z,-1.f,1.f));
+		const float yaw=std::atan2(velocity.x,velocity.y);
+		p->data.angle.z=yaw<0 ? yaw+2*PI : yaw;
+		if (auto node=p->Get3D2())
+			inlineUtils::SetRotationMatrix(node->local.rotate,-velocity.x,velocity.y,velocity.z);
 	}
 
-	static bool PredictAimProjectile(RE::NiPoint3 a_projectilePos, RE::NiPoint3 a_targetPosition, RE::NiPoint3 a_targetVelocity, float a_gravity, RE::NiPoint3& a_projectileVelocity)
+	static void ReflectProjectile(RE::Projectile* projectile)
 	{
-		// http://ringofblades.com/Blades/Code/PredictiveAim.cs
-
-		float projectileSpeedSquared = a_projectileVelocity.SqrLength();
-		float projectileSpeed = std::sqrtf(projectileSpeedSquared);
-
-		if (projectileSpeed <= 0.f || a_projectilePos == a_targetPosition) {
-			return false;
-		}
-
-		float targetSpeedSquared = a_targetVelocity.SqrLength();
-		float targetSpeed = std::sqrtf(targetSpeedSquared);
-		RE::NiPoint3 targetToProjectile = a_projectilePos - a_targetPosition;
-		float distanceSquared = targetToProjectile.SqrLength();
-		float distance = std::sqrtf(distanceSquared);
-		RE::NiPoint3 direction = targetToProjectile;
-		direction.Unitize();
-		RE::NiPoint3 targetVelocityDirection = a_targetVelocity;
-		targetVelocityDirection.Unitize();
-
-		float cosTheta = (targetSpeedSquared > 0)
-			? direction.Dot(targetVelocityDirection)
-			: 1.0f;
-
-		bool bValidSolutionFound = true;
-		float t;
-
-		if (ApproximatelyEqual(projectileSpeedSquared, targetSpeedSquared)) {
-			// We want to avoid div/0 that can result from target and projectile traveling at the same speed
-			//We know that cos(theta) of zero or less means there is no solution, since that would mean B goes backwards or leads to div/0 (infinity)
-			if (cosTheta > 0) {
-				t = 0.5f * distance / (targetSpeed * cosTheta);
-			}
-			else {
-				bValidSolutionFound = false;
-				t = 1;
-			}
-		}
-		else {
-			float a = projectileSpeedSquared - targetSpeedSquared;
-			float b = 2.0f * distance * targetSpeed * cosTheta;
-			float c = -distanceSquared;
-			float discriminant = b * b - 4.0f * a * c;
-
-			if (discriminant < 0) {
-				// NaN
-				bValidSolutionFound = false;
-				t = 1;
-			}
-			else {
-				// a will never be zero
-				float uglyNumber = sqrtf(discriminant);
-				float t0 = 0.5f * (-b + uglyNumber) / a;
-				float t1 = 0.5f * (-b - uglyNumber) / a;
-
-				// Assign the lowest positive time to t to aim at the earliest hit
-				t = std::min(t0, t1);
-				if (t < FLT_EPSILON) {
-					t = std::max(t0, t1);
-				}
-
-				if (t < FLT_EPSILON) {
-					// Time can't flow backwards when it comes to aiming.
-					// No real solution was found, take a wild shot at the target's future location
-					bValidSolutionFound = false;
-					t = 1;
-				}
-			}
-		}
-
-		a_projectileVelocity = a_targetVelocity + (-targetToProjectile / t);
-
-		if (!bValidSolutionFound)
-		{
-			a_projectileVelocity.Unitize();
-			a_projectileVelocity *= projectileSpeed;
-		}
-
-		if (!ApproximatelyEqual(a_gravity, 0.f))
-		{
-			float netFallDistance = (a_projectileVelocity * t).z;
-			float gravityCompensationSpeed = (netFallDistance + 0.5f * a_gravity * t * t) / t;
-			a_projectileVelocity.z = gravityCompensationSpeed;
-		}
-
-		return bValidSolutionFound;
-	}
-
-
-
-	static void ReflectProjectile(RE::Projectile* a_projectile)
-	{
-		a_projectile->GetProjectileRuntimeData().linearVelocity *= -1.f;
-
-		// rotate model
-		auto projectileNode = a_projectile->Get3D2();
-		if (projectileNode)
-		{
-			RE::NiPoint3 direction = a_projectile->GetProjectileRuntimeData().linearVelocity;
-			direction.Unitize();
-
-			a_projectile->data.angle.x = asin(std::clamp(direction.z, -1.0f, 1.0f));
-			a_projectile->data.angle.z = atan2(direction.x, direction.y);
-
-			if (a_projectile->data.angle.z < 0.0) {
-				a_projectile->data.angle.z += PI;
-			}
-
-			if (direction.x < 0.0) {
-				a_projectile->data.angle.z += PI;
-			}
-
-			inlineUtils::SetRotationMatrix(projectileNode->local.rotate, -direction.x, direction.y, direction.z);
-		}
+		if (projectile) applyTrajectory(projectile,projectile->GetProjectileRuntimeData().linearVelocity * -1.f,nullptr);
 	}
 
 	/*Get the body position of this actor.*/
@@ -467,9 +387,7 @@ public:
 	static void RetargetProjectile(RE::Projectile* a_projectile, RE::TESObjectREFR* a_target)
 	{
 			if (!a_projectile || !a_target) return;
-			auto projectileNode = a_projectile->Get3D2();
-			if (!projectileNode) return;
-		a_projectile->GetProjectileRuntimeData().desiredTarget = a_target;
+		const auto handle=a_projectile->GetHandle(), victim=a_target->GetHandle();
 
 		RE::NiPoint3 targetPos = a_target->GetPosition();
 
@@ -479,41 +397,36 @@ public:
 
 			RE::NiPoint3 targetVelocity{};
 			a_target->GetLinearVelocity(targetVelocity);
+		if (handle.get().get()!=a_projectile || a_projectile->IsDeleted() || a_projectile->IsDisabled() ||
+			!a_projectile->Is3DLoaded() || a_projectile->GetProjectileRuntimeData().flags.any(RE::Projectile::Flags::kDestroyed) ||
+			a_projectile->GetProjectileRuntimeData().flags.any(RE::Projectile::Flags::kFading)) return;
+		if (victim.get().get()!=a_target || a_target->IsDeleted() || a_target->IsDisabled() || !a_target->Is3DLoaded()) {
+			ReflectProjectile(a_projectile);
+			return;
+		}
 
 		float projectileGravity = 0.f;
 		if (auto ammo = a_projectile->GetProjectileRuntimeData().ammoSource) {
 			if (auto bgsProjectile = ammo->data.projectile) {
-				projectileGravity = bgsProjectile->data.gravity;
+				const auto scale = bgsProjectile->data.gravity;
 					if (auto bhkWorld = a_projectile->parentCell ? a_projectile->parentCell->GetbhkWorld() : nullptr) {
 					if (auto hkpWorld = bhkWorld->GetWorld1()) {
 						auto vec4 = hkpWorld->gravity;
 						float quad[4];
 							_mm_storeu_ps(quad, vec4.quad);
 						float gravity = -quad[2] * *RE::Offset::g_worldScaleInverse;
-						projectileGravity *= gravity;
+						projectileGravity = scale * gravity;
 					}
 				}
 			}
 		}
 
-		PredictAimProjectile(a_projectile->data.location, targetPos, targetVelocity, projectileGravity, a_projectile->GetProjectileRuntimeData().linearVelocity);
-
-		// rotate
-		RE::NiPoint3 direction = a_projectile->GetProjectileRuntimeData().linearVelocity;
-		direction.Unitize();
-
-		a_projectile->data.angle.x = asin(std::clamp(direction.z, -1.0f, 1.0f));
-		a_projectile->data.angle.z = atan2(direction.x, direction.y);
-
-		if (a_projectile->data.angle.z < 0.0) {
-			a_projectile->data.angle.z += PI;
+		auto velocity=a_projectile->GetProjectileRuntimeData().linearVelocity;
+		if (!combat::predictAim(a_projectile->data.location,targetPos,targetVelocity,projectileGravity,velocity)) {
+			ReflectProjectile(a_projectile);
+			return;
 		}
-
-		if (direction.x < 0.0) {
-a_projectile->data.angle.z += PI;
-		}
-
-		inlineUtils::SetRotationMatrix(projectileNode->local.rotate, -direction.x, direction.y, direction.z);
+		applyTrajectory(a_projectile,velocity,a_target);
 	}
 };
 

@@ -69,8 +69,9 @@ void Utils::Actor::damageav(RE::Actor* a, RE::ActorValue av, float val)
 /*Try to damage this actor's actorvalue. If the actor does not have enough value, do not damage and return false;*/
 bool Utils::Actor::tryDamageAv(RE::Actor* a_actor, RE::ActorValue a_actorValue, float a_damage)
 {
+	if (!a_actor || !a_actor->AsActorValueOwner()) return false;
 	auto currentAv = a_actor->AsActorValueOwner()->GetActorValue(a_actorValue);
-	if (!std::isfinite(a_damage) || a_damage < 0 || currentAv < a_damage) {
+	if (!std::isfinite(currentAv) || !std::isfinite(a_damage) || a_damage < 0 || currentAv < a_damage) {
 		return false;
 	}
 	damageav(a_actor, a_actorValue, a_damage);

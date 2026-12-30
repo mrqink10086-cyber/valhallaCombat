@@ -8,15 +8,17 @@ namespace MaxsuBlockSpark
 	{
 	public:
 		static void playPerfectBlockSpark(RE::Actor* defender) {
-			if (!defender || !defender->GetActorRuntimeData().currentProcess || !defender->GetActorRuntimeData().currentProcess->high || !defender->Get3D()) {
+			if (!defender) return;
+			const auto process = defender->GetActorRuntimeData().currentProcess;
+			if (!process || !process->high || !defender->Get3D()) {
 				return;
 			}
 			auto GetBipeObjIndex = [](RE::TESForm* parryEquipment, bool rightHand) -> RE::BIPED_OBJECT {
 				if (!parryEquipment)
 					return RE::BIPED_OBJECT::kNone;
 
-				if (parryEquipment->As<RE::TESObjectWEAP>()) {
-					switch (parryEquipment->As<RE::TESObjectWEAP>()->GetWeaponType()) {
+				if (auto weapon = parryEquipment->As<RE::TESObjectWEAP>()) {
+					switch (weapon->GetWeaponType()) {
 					case RE::WEAPON_TYPE::kOneHandSword:
 						return rightHand ? RE::BIPED_OBJECT::kOneHandSword : RE::BIPED_OBJECT::kShield;
 					case RE::WEAPON_TYPE::kOneHandAxe:
@@ -50,8 +52,11 @@ namespace MaxsuBlockSpark
 				return;
 			}
 
-			auto defenderNode = defender->GetCurrentBiped()->objects[BipeObjIndex].partClone;
-			if (!defenderNode || !defenderNode.get()) {
+			const auto biped = defender->GetCurrentBiped();
+			auto* cell = defender->GetParentCell();
+			if (!biped || !cell) return;
+			auto defenderNode = biped->objects[BipeObjIndex].partClone;
+			if (!defenderNode) {
 				return;
 			}
 
@@ -61,7 +66,8 @@ namespace MaxsuBlockSpark
 			RE::NiPoint3 sparkPos = defenderNode->worldBound.center;
 
 			//DEBUG("Get Weapon Spark Position!");
-			RE::BSTempEffectParticle::Spawn(defender->GetParentCell(), 0.0f, modelName, defenderNode->world.rotate, sparkPos, 1.0f, 4U, defenderNode.get());		}
+			RE::BSTempEffectParticle::Spawn(cell, 0.0f, modelName, defenderNode->world.rotate, sparkPos, 1.0f, 4U, defenderNode.get());
+		}
 	};
 }
 

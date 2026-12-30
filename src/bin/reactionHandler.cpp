@@ -23,6 +23,7 @@ static inline const RE::BSFixedString recoilLargeStart = "recoilLargeStart";
 
 
 void reactionHandler::triggerContinuousStagger(RE::Actor* a_causer, RE::Actor* a_reactor, reactionType a_reactionType) {
+	if (!a_causer || !a_reactor || !a_reactor->Is3DLoaded()) return;
 	a_reactor->NotifyAnimationGraph(staggerStop);
 	async_triggerContinuousStagger(a_causer, a_reactor, a_reactionType);
 }
@@ -43,6 +44,7 @@ void reactionHandler::triggerStagger(RE::Actor* a_aggressor, RE::Actor* a_reacto
 }
 
 void reactionHandler::triggerRecoil(RE::Actor* a_reactor, reactionType a_reactionType) {
+	if (!a_reactor || !a_reactor->Is3DLoaded()) return;
 	a_reactor->NotifyAnimationGraph(recoilLargeStart);
 }
 

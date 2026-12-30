@@ -16,6 +16,8 @@
 struct CombatRuntime {
  std::vector<std::function<void()>> tasks;
  bool active=true;
+ unsigned epoch=1;
+ unsigned session() const { return epoch; }
  static CombatRuntime& get() { static CombatRuntime r; return r; }
  bool ready() { return active; }
  std::uint64_t schedule(float,std::function<void()> callback) { if (!active) return 0; tasks.push_back(std::move(callback)); return tasks.size(); }
@@ -25,26 +27,35 @@ namespace RE {
 struct Actor;
 struct ActorPtr { Actor* actor; Actor* get() const { return actor; } Actor* operator->() const { return actor; } explicit operator bool() const { return actor!=nullptr; } };
 struct ActorHandle {
- Actor* actor=nullptr; ActorPtr get() const { return {actor}; }
+ Actor* actor=nullptr; ActorPtr get() const;
  bool operator==(const ActorHandle&) const=default;
  bool operator<(const ActorHandle& other) const { return std::less<Actor*>{}(actor,other.actor); }
 };
 struct Position { float x=0,y=0; float GetDistance(Position other) const { return std::hypot(x-other.x,y-other.y); } };
 struct Process { bool high=true; bool InHighProcess() { return high; } };
-struct TESIdleForm {};
+struct TESIdleForm { int GetFormID() const { return 1; } };
+struct TESForm {
+ static inline TESIdleForm* selected{};
+ template<class T> static T* LookupByID(int id) { return id==1 ? selected : nullptr; }
+};
 enum class WEAPON_TYPE { kHandToHandMelee,kOneHandSword,kOneHandDagger,kOneHandAxe,kOneHandMace,kTwoHandSword,kTwoHandAxe,kBow,kCrossbow };
 struct Weapon { int id=1; WEAPON_TYPE type=WEAPON_TYPE::kOneHandSword; bool melee=true; bool IsMelee() { return melee; } int GetFormID() { return id; } WEAPON_TYPE GetWeaponType() { return type; } };
 struct MagicTarget { enum class Archetype { kParalysis }; bool paralyzed=false; bool HasEffectWithArchetype(Archetype) { return paralyzed; } };
 enum class ActorValue { kHealth };
 struct Values { float health=100; float GetActorValue(ActorValue) { return health; } };
 struct Actor {
- bool dead=false,loaded=true,broken=true,player=false,teammate=false,essential=false,protectedActor=false,child=false;
+ bool dodge=false;
+ bool GetGraphVariableBool(const char*,bool& flag) { flag=dodge; return true; }
+ bool live=true,dead=false,loaded=true,broken=true,player=false,teammate=false,essential=false,protectedActor=false,child=false;
  bool hostile=true,los=true,killmove=false,mounted=false,humanoid=true,dual=false,back=false;
  int race=1; float maximum=100; encounters::Tier tier=encounters::Tier::normal;
  Position pos; Process process; MagicTarget magic; Values values; Weapon weapon; bool armed=true;
  struct Runtime { Process* currentProcess; } runtime{&process};
  template<class T> T* As() { return static_cast<T*>(this); }
  ActorHandle GetHandle() { return {this}; }
+ bool deleted=false;
+ bool IsDeleted() const { return deleted; }
+ bool IsDisabled() const { return false; }
  bool Is3DLoaded() { return loaded; } bool IsInKillMove() { return killmove; }
  bool IsOnMount() { return mounted; } bool IsEssential() { return essential; }
  bool IsProtected() { return protectedActor; } bool IsChild() { return child; }
@@ -57,6 +68,7 @@ struct Actor {
  float GetActorValueMax(ActorValue) { return maximum; }
  int GetFormID() { return 1; } const char* GetName() { return "target"; }
 };
+ActorPtr ActorHandle::get() const { return {actor && actor->live ? actor : nullptr}; }
 struct PlayerCharacter : Actor { static PlayerCharacter* GetSingleton() { static PlayerCharacter p; p.player=true; return &p; } };
 struct CrosshairPickData { ActorHandle target; static CrosshairPickData* GetSingleton() { static CrosshairPickData p; return &p; } ActorHandle GetActiveTarget() { return target; } };
 namespace BSContainer { enum class ForEachResult { kContinue }; }
@@ -103,29 +115,37 @@ inline int notifications=0;
 void notifyExecution(const char*) { ++notifications; }
 struct stunHandler { static stunHandler* GetSingleton() { static stunHandler h; return &h; } bool getIsStunBroken(RE::Actor* actor) { return actor->broken; } };
 struct executionHandler {
+ void monitorPlayback(RE::ActorHandle,RE::ActorHandle,std::uint64_t,unsigned);
  std::set<RE::ActorHandle> pending; std::uint64_t queued=0;
  std::mutex statusMutex; std::string targetInfo,lastStatus; RE::ActorHandle promptTarget; float promptCountdown=0;
  struct Eligibility { bool allowed; const char* reason; };
  void report(std::string text) { lastStatus=std::move(text); }
- void tryPcExecution(); bool attemptExecute(RE::Actor*,RE::Actor*); bool tryAutomatic(RE::Actor*,RE::Actor*);
+ void tryPcExecution(); bool attemptExecute(RE::Actor*,RE::Actor*,bool=false); bool tryAutomatic(RE::Actor*,RE::Actor*);
+ static bool canAutomate(RE::Actor*);
  float openingDamageMultiplier(RE::Actor*); void updatePrompt(float);
  Eligibility evaluate(RE::Actor*,RE::Actor*,bool checkPending=true);
  const std::vector<RE::TESIdleForm*>* idlesFor(RE::Actor*,RE::Actor*);
- RE::Actor* selectTarget(RE::Actor*);
- void queueExecutionIdle(RE::Actor*,RE::Actor*,RE::TESIdleForm*,int);
- void queueExecutionIdle(RE::Actor*,RE::Actor*,std::vector<RE::TESIdleForm*>,int);
+ RE::ActorHandle selectTarget(RE::Actor*);
+ void queueExecutionIdle(RE::Actor*,RE::Actor*,RE::TESIdleForm*,bool);
+ void queueExecutionIdle(RE::Actor*,RE::Actor*,std::vector<RE::TESIdleForm*>,bool);
 };
+#include "../src/include/CombatGuards.h"
 #include "execution_functions.inc"
 void require(bool value,const char* message) { if (!value) throw std::runtime_error(message); }
 int main() {
  try {
  executionHandler h; auto player=RE::PlayerCharacter::GetSingleton(); RE::Actor behind,near,front,follower;
+ RE::TESForm::selected=&data::idle;
  auto& runtime=CombatRuntime::get(); behind.pos.x=-10; near.pos={10,80}; front.pos.x=100;
  auto& actors=RE::ProcessLists::GetSingleton()->actors; actors={&behind,&near,&front};
- require(h.selectTarget(player)==&front,"manual target must be in front");
+ require(h.selectTarget(player).get().get()==&front,"manual target must be in front");
  near.pos={40,20}; RE::CrosshairPickData::GetSingleton()->target={&near};
- require(h.selectTarget(player)==&near,"eligible crosshair wins");
- near.essential=true; require(h.selectTarget(player)==&front,"invalid crosshair falls back");
+ require(h.selectTarget(player).get().get()==&near,"eligible crosshair wins");
+ const auto chosen=h.selectTarget(player);
+ near.live=false;
+ require(!chosen.get(),"target unloaded after selection must not be dereferenced");
+ near.live=true;
+ near.essential=true; require(h.selectTarget(player).get().get()==&front,"invalid crosshair falls back");
  front.broken=false; require(!h.evaluate(player,&front).allowed,"healthy normal needs stun");
  front.values.health=20; require(h.evaluate(player,&front).allowed,"normal low HP works without stun");
  front.tier=encounters::Tier::boss; front.broken=true; front.values.health=100;
@@ -143,6 +163,8 @@ int main() {
  h.updatePrompt(.25f);
  require(h.targetInfo.find("Normal")!=std::string::npos && h.targetInfo.find("Boss")==std::string::npos,"diagnostic follows eligible fallback instead of ineligible crosshair");
  near.essential=true;
+ require(!h.tryAutomatic(&follower,&front),"ordinary NPC cannot bypass automatic settings");
+ front.dodge=true; require(!h.attemptExecute(player,&front),"no execution during iframe"); front.dodge=false;
  follower.teammate=true; require(!h.tryAutomatic(&follower,&front),"followers default to manual permission");
  require(!h.tryAutomatic(player,&front),"player auto disabled");
  settings::bFollowerAutoExecution=true; require(h.tryAutomatic(&follower,&front),"follower option works"); runtime.drain(); runtime.drain();
@@ -156,7 +178,28 @@ int main() {
  front.values.health=20; h.tryPcExecution(); const auto queued=h.queued;
  RE::Offset::reenter=[&h] { h.tryPcExecution(); }; runtime.drain();
  require(RE::Offset::plays==1 && h.queued==queued && h.pending.size()==2,"playback reentry deduplicated");
- runtime.drain(); RE::Offset::reenter={}; require(h.pending.empty(),"pending released");
+ front.killmove=true; runtime.drain(); require(h.pending.size()==2,"keep both actors during playback");
+ front.killmove=false; runtime.drain(); RE::Offset::reenter={}; require(h.pending.empty(),"pending released");
+ h.tryPcExecution();
+ RE::Offset::reenter=[&] { front.live=false; }; runtime.drain();
+ require(h.pending.empty() && runtime.tasks.empty(),"lost handle in paired idle cancels follow-up");
+ front.live=true;
+ h.tryPcExecution();
+ RE::Offset::reenter=[&] { front.deleted=true; }; runtime.drain();
+ require(h.pending.empty() && runtime.tasks.empty(),"deleted actor cannot keep playback pending");
+ front.deleted=false;
+ const auto plays=RE::Offset::plays;
+ settings::bAutoExecution=true; require(h.tryAutomatic(player,&front),"auto request");
+ settings::bAutoExecution=false; runtime.drain();
+ require(RE::Offset::plays==plays && h.pending.empty(),"revoked auto permission cancels playback");
+ h.tryPcExecution(); RE::TESForm::selected=nullptr; runtime.drain();
+ require(RE::Offset::plays==plays && h.pending.empty(),"missing idle cancels playback");
+ RE::TESForm::selected=&data::idle;
+ h.tryPcExecution();
+ RE::Offset::reenter=[&] { ++runtime.epoch; h.pending.clear(); h.pending.insert(front.GetHandle()); };
+ runtime.drain(); RE::Offset::reenter={};
+ require(h.pending.size()==1 && runtime.tasks.empty(),"old execution cannot erase new session state");
+ h.pending.clear();
  RE::CrosshairPickData::GetSingleton()->target={&front};
  h.updatePrompt(.25f); const int before=notifications; h.updatePrompt(.25f);
  require(notifications==before && h.targetInfo.find("Boss")!=std::string::npos,"prompt stable and classification visible");

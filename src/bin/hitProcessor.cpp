@@ -10,11 +10,20 @@
 #include "include/events.h"
 #include "include/CombatTrace.h"
 void hitProcessor::processHit(RE::Actor* a_aggressor, RE::Actor* a_victim, RE::HitData& a_hitData) {
+	if (!a_aggressor || !a_victim || !CombatRuntime::get().ready()) return;
+	const auto session=CombatRuntime::get().session();
+	combat::ActorPin attacker(a_aggressor), victim(a_victim);
+	const auto current=[&] {
+		return session==CombatRuntime::get().session() && attacker.current() && victim.current();
+	};
+	if (!current() || combat::inIFrame(a_victim)) return;
 #if VC_COMBAT_TRACE
 	VC_TRACE_SCOPE(CombatTrace::EventKind::HitProcessing, a_aggressor->GetHandle().native_handle(), CombatRuntime::get().session());
 	VC_TRACE_EVENT(CombatTrace::EventKind::Hit, a_aggressor->GetHandle().native_handle(), CombatRuntime::get().session());
 #endif
 	animEventHandler::flush();
+	if (!current() || (a_hitData.weapon && !a_hitData.weapon->IsMelee() &&
+		!a_hitData.flags.any(RE::HitData::Flag::kBash))) return;
 	//offset damage from hitdata, based on player difficulty setting.
 	float realDamage = a_hitData.totalDamage;
 	inlineUtils::offsetRealDamage(realDamage, a_aggressor, a_victim);
@@ -22,9 +31,10 @@ void hitProcessor::processHit(RE::Actor* a_aggressor, RE::Actor* a_victim, RE::H
 	using HITFLAG = RE::HitData::Flag;
 	const bool victimExhausted = attackHandler::enabledFor(a_victim) && debuffHandler::GetSingleton()->isInDebuff(a_victim);
 	if (victimExhausted) reactionHandler::triggerStagger(a_aggressor, a_victim, reactionHandler::kLargest);
+	if (!current()) return;
 	if (hitFlag.any(HITFLAG::kBlocked)) {
 		blockHandler::GetSingleton()->processPhysicalBlock(a_victim, a_aggressor, hitFlag, a_hitData);
-		if (settings::bBlockedHitRegenStamina && attackHandler::enabledFor(a_aggressor)) {
+		if (current() && settings::bBlockedHitRegenStamina && attackHandler::enabledFor(a_aggressor)) {
 			if (!hitFlag.any(HITFLAG::kBash) && !hitFlag.any(HITFLAG::kPowerAttack)) {
 				attackHandler::GetSingleton()->OnLightHit(a_aggressor);
 			}
@@ -49,12 +59,12 @@ void hitProcessor::processHit(RE::Actor* a_aggressor, RE::Actor* a_victim, RE::H
 	if (attackHandler::enabledFor(a_aggressor) && !hitFlag.any(HITFLAG::kPowerAttack)) {
 		attackHandler::GetSingleton()->OnLightHit(a_aggressor);
 	}
+	if (!current()) return;
 	if (victimExhausted) {
 		Utils::Actor::restoreav(a_victim, RE::ActorValue::kStamina, a_victim->AsActorValueOwner()->GetPermanentActorValue(RE::ActorValue::kStamina) * settings::fMeleeRewardLightHit_Percent);
 	}
 
-	//DEBUG("test execution");
-	//executionHandler::GetSingleton()->playExecutionIdle(aggressor, victim, data::testIdle);
+	if (!current()) return;
 	if (hitFlag.any(HITFLAG::kPowerAttack)) {
 		bool b;
 		//TODO:redo stun damage for elden counter
@@ -67,6 +77,7 @@ void hitProcessor::processHit(RE::Actor* a_aggressor, RE::Actor* a_victim, RE::H
 	else {
 		stunHandler::GetSingleton()->processStunDamage(stunHandler::STUNSOURCE::lightAttack, a_hitData.weapon, a_aggressor, a_victim, realDamage);
 	}
-	if (!a_hitData.weapon || a_hitData.weapon->IsMelee()) executionHandler::GetSingleton()->tryAutomatic(a_aggressor,a_victim);
+	if (current() && std::isfinite(realDamage) && realDamage>0)
+		executionHandler::GetSingleton()->tryAutomatic(a_aggressor,a_victim);
 
 }

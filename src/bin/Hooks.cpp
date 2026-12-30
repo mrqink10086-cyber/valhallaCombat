@@ -102,7 +102,11 @@ used to block stamina regen in certain situations.*/
 			_ProcessHit(victim, hitData);
 			return;
 		}
-			hitProcessor::GetSingleton()->processHit(aggressor.get(), victim, hitData);
+		combat::ActorPin target(victim);
+		if (!target.current()) { _ProcessHit(victim,hitData); return; }
+		const auto session=CombatRuntime::get().session();
+		hitProcessor::GetSingleton()->processHit(aggressor.get(), victim, hitData);
+		if (session!=CombatRuntime::get().session() || !target.current()) return;
 #if VC_COMBAT_TRACE
 			VC_TRACE_SCOPE(CombatTrace::EventKind::EngineMeleeHit, victim->GetHandle().native_handle(), CombatRuntime::get().session());
 #endif
@@ -138,7 +142,7 @@ used to block stamina regen in certain situations.*/
 		}
 		return true;
 	}
-	inline bool shouldIgnoreHit(RE::Projectile* a_projectile, RE::hkpAllCdPointCollector* a_AllCdPointCollector)
+	inline bool shouldIgnoreHit(RE::Projectile* a_projectile, RE::hkpAllCdPointCollector* a_AllCdPointCollector, bool missile)
 	{
 #if VC_COMBAT_TRACE
 			VC_TRACE_SCOPE(CombatTrace::EventKind::ProjectileCollision, 0, CombatRuntime::get().session());
@@ -157,12 +161,12 @@ used to block stamina regen in certain situations.*/
 			auto refrB = RE::TESHavokUtilities::FindCollidableRef(*hit.rootCollidableB);
 			if (refrA && refrA->formType == RE::FormType::ActorCharacter) {
 				if (auto* actorA = refrA->As<RE::Actor>(); actorA && actorA->Is3DLoaded() && !Utils::Actor::isDead(actorA)) {
-						if (blockHandler::GetSingleton()->processProjectileBlock(actorA, a_projectile, const_cast<RE::hkpCollidable*>(hit.rootCollidableB))) return true;
+						return blockHandler::GetSingleton()->processProjectileBlock(actorA, a_projectile, missile);
 				}
 			}
 			if (refrB && refrB->formType == RE::FormType::ActorCharacter) {
 				if (auto* actorB = refrB->As<RE::Actor>(); actorB && actorB->Is3DLoaded() && !Utils::Actor::isDead(actorB)) {
-						if (blockHandler::GetSingleton()->processProjectileBlock(actorB, a_projectile, const_cast<RE::hkpCollidable*>(hit.rootCollidableA))) return true;
+						return blockHandler::GetSingleton()->processProjectileBlock(actorB, a_projectile, missile);
 				}
 			}
 		}
@@ -174,7 +178,7 @@ used to block stamina regen in certain situations.*/
 		if (!a_this || !a_AllCdPointCollector) {
 				return false;
 		}
-		if (shouldIgnoreHit(a_this, a_AllCdPointCollector)) {
+		if (shouldIgnoreHit(a_this, a_AllCdPointCollector, false)) {
 				return true;
 		};
 			return _arrowCollission(a_this, a_AllCdPointCollector);
@@ -186,7 +190,7 @@ used to block stamina regen in certain situations.*/
 		if (!a_this || !a_AllCdPointCollector) {
 				return false;
 		}
-		if (shouldIgnoreHit(a_this, a_AllCdPointCollector)) {
+		if (shouldIgnoreHit(a_this, a_AllCdPointCollector, true)) {
 				return true;
 		};
 			return _missileCollission(a_this, a_AllCdPointCollector);
@@ -196,13 +200,21 @@ used to block stamina regen in certain situations.*/
 	void Hook_OnMeleeCollision::processHit(RE::Actor* a_aggressor, RE::Actor* a_victim, std::int64_t a_int1, bool a_bool, void* a_unkptr)
 	{
 			if (!CombatRuntime::get().ready() || !a_aggressor || !a_victim) { _ProcessHit(a_aggressor,a_victim,a_int1,a_bool,a_unkptr); return; }
+		combat::MeleeContact contact(a_aggressor,a_victim);
+		if (contact.duplicate) return;
+		combat::ActorPin attacker(a_aggressor), victim(a_victim);
+		if (!attacker.current() || !victim.current() || combat::inIFrame(a_victim)) {
+			_ProcessHit(a_aggressor,a_victim,a_int1,a_bool,a_unkptr);
+			return;
+		}
 		if (settings::bTimedBlockToggle && blockHandler::GetSingleton()->processMeleeTimedBlock(a_victim, a_aggressor, blockHandler::GetSingleton()->getIsForcedTimedBlocking(a_victim), blockHandler::GetSingleton()->getIsForcedPerfectBlocking(a_victim))) {
 			return;
 		}
+		if (!attacker.current() || !victim.current()) return;
 		if (settings::bTackleToggle && blockHandler::GetSingleton()->processMeleeTackle(a_victim, a_aggressor)) {
 			return;
 		}
-		_ProcessHit(a_aggressor, a_victim, a_int1, a_bool, a_unkptr);
+		if (attacker.current() && victim.current()) _ProcessHit(a_aggressor, a_victim, a_int1, a_bool, a_unkptr);
 	}
 
 	/*Check if the attack action should be performed depending on the actor's debuff state.*/
@@ -252,7 +264,8 @@ used to block stamina regen in certain situations.*/
 							auto handler = blockHandler::GetSingleton();
 							auto player = RE::PlayerCharacter::GetSingleton();
 							auto controls = RE::PlayerControls::GetSingleton();
-							if (!player || !controls || handler->isBlockKeyHeld() || handler->keyGeneration() != generation) return;
+							if (!player || !controls || !controls->attackBlockHandler ||
+								handler->isBlockKeyHeld() || handler->keyGeneration() != generation) return;
 							auto event = RE::ButtonEvent::Create(device, "forceRelease", code, 0, duration);
 							if (event) {
 								_ProcessButton(controls->attackBlockHandler, event, &controls->data);

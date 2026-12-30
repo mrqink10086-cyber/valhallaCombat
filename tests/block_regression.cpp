@@ -5,11 +5,18 @@
 #include <cstdio>
 #include <stdexcept>
 #include <unordered_set>
+#include "../src/include/CombatGuards.h"
 namespace RE {
 enum class ActorValue { kStamina };
 enum class FormType { ActorCharacter };
 enum class ATTACK_STATE_ENUM { kNone, kSwing };
 struct Actor {
+ struct Handle { Actor* a; struct Ptr { Actor* a; Actor* get() const { return a; } }; Ptr get() const { return {a}; } };
+ Handle GetHandle() { return {this}; }
+ bool IsDeleted() const { return false; }
+ bool IsDisabled() const { return false; }
+ bool enabled=false,iframe=false;
+ bool GetGraphVariableBool(const char* name,bool& flag) { flag=name[1]=='I' && name[2]=='f' ? enabled : iframe; return true; }
  float stamina=100;
  Actor* AsActorValueOwner() { return this; }
  float GetActorValue(ActorValue) { return stamina; }
@@ -49,7 +56,7 @@ struct blockHandler {
 	float pcTimedBlockCooldownTimer=0,pcHotTimer=3,pcTackleTimer=0,pcTackleCooldownTimer=0;
 	std::uint32_t pcPerfectBlockCountdown=3;
 	std::unordered_set<int> pendingProjectiles;
- std::uint64_t blockGeneration=0;
+ std::uint64_t blockGeneration=0,projectileGeneration=0;
  float pcTimedBlockTimer=0;
  int tackles=0;
  static blockHandler* GetSingleton() { static blockHandler b; return &b; }
@@ -59,7 +66,12 @@ struct blockHandler {
 	static void pcBlockWindowPenalty_update(blockWindowPenaltyLevel&,bool);
  void processStaminaBlock(RE::Actor*,RE::Actor*,REX::EnumSet<RE::HitData::Flag,std::uint32_t>,RE::HitData&);
  static PRECISION_API::PreHitCallbackReturn precisionPrehitCallbackFunc(const PRECISION_API::PrecisionHitData&);
- bool processMeleeTimedBlock(RE::Actor*,RE::Actor*,bool,bool) { return false; }
+ bool parry=false;
+ bool processMeleeTimedBlock(RE::Actor* b,RE::Actor* a,bool,bool) {
+    if (!parry) return false;
+    parry=false;
+    return precisionPrehitCallbackFunc({a,b}).bIgnoreHit;
+ }
  bool processMeleeTackle(RE::Actor*,RE::Actor*) { ++tackles; return true; }
  bool getIsForcedTimedBlocking(RE::Actor*) { return false; }
  bool getIsForcedPerfectBlocking(RE::Actor*) { return false; }
@@ -69,10 +81,18 @@ void require(bool value) { if (!value) throw std::runtime_error("block regressio
 int main() {
  auto h=blockHandler::GetSingleton();
  h->onBlockKeyDown(); const auto first=h->blockGeneration;
+ h->pendingProjectiles.insert(17);
  h->onBlockKeyUp(); h->onBlockKeyDown(); require(h->isBlockButtonPressed && h->blockGeneration!=first);
+ require(h->pendingProjectiles.contains(17));
  settings::bTimedBlockToggle=false; settings::bTimedBlockProjectileToggle=false;
  h->onBlockKeyUp(); require(!h->isBlockButtonPressed);
  RE::Actor blocker,attacker;
+ settings::bTimedBlockToggle=true; h->parry=true;
+ require(h->precisionPrehitCallbackFunc({&attacker,&blocker}).bIgnoreHit && h->tackles==0);
+ settings::bTimedBlockToggle=false;
+ blocker.enabled=blocker.iframe=true;
+ require(!h->precisionPrehitCallbackFunc({&attacker,&blocker}).bIgnoreHit && h->tackles==0);
+ blocker.iframe=false;
  require(h->precisionPrehitCallbackFunc({&attacker,&blocker}).bIgnoreHit && h->tackles==1);
  RE::HitData hit;
  h->processStaminaBlock(&blocker,&attacker,{},hit);

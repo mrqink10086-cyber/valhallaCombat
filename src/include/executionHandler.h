@@ -6,7 +6,7 @@ class executionHandler {
 public:
 
 	bool executionKeyDown;
-	robin_hood::unordered_map<RE::Actor*, RE::Actor*> executionMap;
+	void monitorPlayback(RE::ActorHandle,RE::ActorHandle,std::uint64_t,unsigned);
 	static executionHandler* GetSingleton()
 	{
 		static executionHandler singleton;
@@ -22,18 +22,19 @@ public:
 		void report(std::string value) { std::lock_guard lock(statusMutex); lastStatus=std::move(value); }
 			void reset() { pending.clear(); promptTarget={}; promptCountdown=0; std::lock_guard lock(statusMutex); targetInfo="No target"; }
 
-	void queueExecutionIdle(RE::Actor* a_executor, RE::Actor* a_victim, RE::TESIdleForm* a_executionIdle, int i);
+	void queueExecutionIdle(RE::Actor*, RE::Actor*, RE::TESIdleForm*, bool automatic);
 
-	void queueExecutionIdle(RE::Actor* a_executor, RE::Actor* a_victim, std::vector<RE::TESIdleForm*> a_executionIdleV, int i);
+	void queueExecutionIdle(RE::Actor*, RE::Actor*, std::vector<RE::TESIdleForm*>, bool automatic);
 
-	bool attemptExecute(RE::Actor* executor, RE::Actor* victim);
+	bool attemptExecute(RE::Actor* executor, RE::Actor* victim, bool automatic=false);
+	static bool canAutomate(RE::Actor*);
 
 
 private:
 		struct Eligibility { bool allowed; const char* reason; };
 		Eligibility evaluate(RE::Actor*,RE::Actor*,bool checkPending=true);
 		const std::vector<RE::TESIdleForm*>* idlesFor(RE::Actor*,RE::Actor*);
-		RE::Actor* selectTarget(RE::Actor*);
+		RE::ActorHandle selectTarget(RE::Actor*);
 		std::string targetInfo{"No target"};
 		RE::ActorHandle promptTarget;
 		float promptCountdown{0};

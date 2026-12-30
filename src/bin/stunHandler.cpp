@@ -227,6 +227,7 @@ void stunHandler::processStunDamage(STUNSOURCE source, RE::TESObjectWEAP* weapon
 {
     if (!CombatRuntime::get().ready() || !settings::bStunToggle || !victim || !aggressor ||
         !std::isfinite(base) || victim->IsPlayerRef() || (victim->IsPlayerTeammate() && !settings::bFriendlyStunToggle)) return;
+    if (!victim->Is3DLoaded() || !aggressor->Is3DLoaded() || combat::inIFrame(victim)) return;
     if (mutating) {
         const auto form=weapon?weapon->GetFormID():0;
         CombatRuntime::get().schedule(0,[source,form,a=aggressor->GetHandle(),v=victim->GetHandle(),base] {
